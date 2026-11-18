@@ -1,0 +1,6 @@
+outs:
+- md5: a224455b171975f237bca412ed8654fb.dir
+  size: 230540940
+  nfiles: 22
+  hash: md5
+  path: artifacts
