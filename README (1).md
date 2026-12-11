@@ -19,13 +19,13 @@ continue avec GitHub Actions.
 ## Sommaire
 
 1. [Contexte et problématique](#-contexte-et-problématique)
-2. [Idée générale](#-idée-générale)
+2. [Démarche et idée générale](#-démarche-et-idée-générale)
 3. [Dataset](#-dataset)
 4. [Architecture](#️-architecture)
 5. [Démarrage rapide](#-démarrage-rapide)
 6. [Guide pas à pas](#-guide-pas-à-pas)
 7. [Structure du dépôt](#-structure-du-dépôt)
-8. [Cycle de vie du modèle](#-cycle-de-vie-du-modèle)
+8. [Pipelines du projet et cycle de vie du modèle](#-pipelines-du-projet-et-cycle-de-vie-du-modèle)
 9. [API](#-api)
 10. [Monitoring](#-monitoring)
 11. [Configuration](#️-configuration)
@@ -63,7 +63,9 @@ Elle se décompose en quatre défis :
 
 ---
 
-## 💡 Idée générale
+## 💡 Démarche et idée générale
+
+### Idée générale
 
 1. Pour chaque commande, on calcule des **features connues au moment de l'achat** (distance
    vendeur-client, délai promis, poids, frais de port, jour et heure…).
@@ -73,6 +75,19 @@ Elle se décompose en quatre défis :
 4. Un pipeline automatique surveille les nouvelles données : validation, dérive, ré-entraînement,
    comparaison au modèle en production, promotion ou rejet.
 5. L'API sert le modèle « champion » et expose ses métriques.
+
+### Démarche méthodologique (de bout en bout)
+
+Le projet suit une démarche MLOps structurée en **cinq phases** pour passer d'un jeu de données brut
+à un service prédictif fiable et maintenu dans le temps :
+
+| Phase | Objectif | Choix méthodologiques clés |
+|---|---|---|
+| **1. Cadrage & préparation des données** | Construire un dataset propre, fidèle au moment de la commande | Jointure des tables Olist au niveau commande ; suppression stricte de toute information postérieure à l'achat (pas de fuite de données) ; versionnement DVC |
+| **2. Analyse & découpage temporel** | Évaluer le modèle dans des conditions réalistes | Séparation chronologique **train / validation / test** (jamais aléatoire) afin d'éviter d'utiliser le futur pour prédire le passé |
+| **3. Modélisation & décision métier** | Optimiser l'impact opérationnel malgré le déséquilibre (~8 % de retards) | Comparaison Baseline vs LightGBM vs XGBoost via **PR-AUC** ; calibrage du seuil de décision par fonction de coût (`COST_MISSED_LATE` vs `COST_FALSE_ALERT`) ; suivi dans MLflow |
+| **4. Automatisation & Quality Gates** | Garantir qu'aucun modèle dégradé n'atteint la production | Pipeline CI/CT GitHub Actions : validation bloquante des données, détection de dérive Evidently, duel **Champion / Challenger** et test de scénario métier |
+| **5. Déploiement & observabilité** | Servir les prédictions sans divergence entraînement/inférence | Prétraitement partagé (`backend/src/preprocessing.py`), API FastAPI conteneurisée (Docker), sondes `/live` & `/health`, et métriques Prometheus |
 
 ---
 
@@ -160,7 +175,9 @@ flowchart LR
     P -->|POST /update-drift-metrics| API
 ```
 
-Trois flux à retenir :
+### Vue d'ensemble des flux
+
+Trois flux structurent l'architecture :
 
 * **Données → modèle** : la dérive déclenche l'entraînement, mais un nouveau modèle n'est promu que
   s'il bat le champion, puis seulement s'il passe le test de scénario.
@@ -168,6 +185,19 @@ Trois flux à retenir :
   MLflow, pas un fichier local arbitraire.
 * **Production → supervision** : l'API expose ses métriques ; la dérive publiée par le pipeline est
   visible via l'API.
+
+### Enchaînement global (initialisation puis boucle continue)
+
+```mermaid
+flowchart TD
+    A["1. Données brutes Kaggle<br/>(9 CSV Olist)"] --> B["2. build_dataset.py<br/>Jointure, cible retard, anti-fuite"]
+    B --> C["3. Versionnement DVC<br/>data/processed/olist_delay.csv.dvc"]
+    C --> D["4. Notebooks 01 → 04<br/>EDA, split temporel, LightGBM/XGBoost,<br/>seuil par coût, MLflow champion"]
+    D --> E["5. API FastAPI (Docker)<br/>Chargement du champion + preprocessing.py"]
+    E --> F["6. Nouvelles commandes<br/>(simulate_new_data.py)"]
+    F --> G["7. Pipeline GitHub Actions<br/>Validation → Evidently → Ré-entraînement<br/>→ Champion/Challenger → Test scénario"]
+    G -- "nouveau champion promu" --> E
+```
 
 ---
 
@@ -220,6 +250,9 @@ python -c "import lightgbm, xgboost, mlflow, evidently; print('OK')"
 
 ### 3. Configuration
 
+Créer le fichier `.env` local (jamais commité dans Git) pour paramétrer MLflow et, si besoin, les
+accès distants DagsHub :
+
 ```bash
 cp .env.example .env
 ```
@@ -231,7 +264,11 @@ cp .env.example .env
 
 Le fichier `.env` n'est **jamais commité**.
 
-### 4. Données
+### 4. Données et versionnement DVC
+
+Cette étape télécharge le jeu de données Kaggle, exécute `build_dataset.py` pour produire le tableau
+analytique propre (`data/processed/olist_delay.csv`), puis place ce fichier sous contrôle **DVC**
+afin de conserver un historique léger dans Git (seul le pointeur `.dvc` est commité) :
 
 ```bash
 pip install kaggle                         # jeton : Kaggle > Settings > API > Create New Token
@@ -243,8 +280,12 @@ git add data/processed/olist_delay.csv.dvc data/processed/.gitignore && git comm
 ```
 
 Les CSV bruts et le tableau final ne sont **pas** commités dans Git : seul le pointeur `.dvc` l'est.
+Si un remote DagsHub est configuré, pousser les données avec `dvc push` avant `git push`.
 
-### 5. Notebooks
+### 5. Exploration, modélisation et registre (Notebooks)
+
+Les notebooks formalisent la démarche data science avant l'automatisation. Ils doivent être
+exécutés dans l'ordre :
 
 | Notebook | Rôle |
 |---|---|
@@ -255,6 +296,9 @@ Les CSV bruts et le tableau final ne sont **pas** commités dans Git : seul le p
 
 ### 6. API en local
 
+Une fois le modèle exporté dans `artifacts/model` (via le notebook `04` ou le pipeline), démarrer
+le service de prédiction :
+
 ```bash
 docker compose up -d --build
 docker compose ps                          # « api » doit passer à healthy
@@ -263,6 +307,25 @@ docker compose down
 ```
 
 Sans Docker : `uvicorn backend.src.api:app --reload --port 8000`.
+Vérifier ensuite `GET /health` (`200 OK`) et tester `POST /predict` via <http://localhost:8000/docs>.
+
+### 7. Simulation de dérive et boucle de ré-entraînement
+
+Pour démontrer le comportement du pipeline MLOps face à de nouvelles données :
+
+```bash
+python pipeline/simulate_new_data.py       # génère data/processed/new_data.csv (commandes récentes)
+python pipeline/validate_data.py           # vérifie schéma, types, bornes et États
+python pipeline/drift_detection.py         # évalue la dérive Evidently (score + rapport)
+```
+
+Si la dérive dépasse `DRIFT_THRESHOLD`, lancer le ré-entraînement et l'arbitrage :
+
+```bash
+python pipeline/train_model.py
+python pipeline/register_best_model.py
+pytest test/test_delay_scenario.py
+```
 
 ---
 
@@ -294,19 +357,66 @@ Sans Docker : `uvicorn backend.src.api:app --reload --port 8000`.
 
 ---
 
-## 🔁 Cycle de vie du modèle
+## 🔁 Pipelines du projet et cycle de vie du modèle
 
-### Pipeline ML (GitHub Actions)
+Le projet s'articule autour de **quatre pipelines complémentaires** couvrant l'ensemble du cycle de
+vie MLOps : préparation des données, entraînement initial, boucle automatisée CI/CT et inférence.
 
-| # | Étape | Condition | Bloquante |
-|---|---|---|---|
-| 1 | Récupération du code et des données (`dvc pull`) | toujours | oui |
-| 2 | **Validation des données** : schéma, valeurs nulles, bornes, États connus | toujours | **oui** |
-| 3 | **Dérive** (Evidently) sur `distance_km`, `promised_days`, `freight_sum`, `weight_g`, `customer_state`, `month` | toujours | — |
-| 4 | **Entraînement** : LightGBM, XGBoost, RandomForest | dérive > seuil | oui |
-| 5 | **Champion / challenger** | dérive | oui |
-| 6 | **Test de scénario** : ≥ `MIN_DETECTED` retards détectés sur un jeu fixe | dérive | **oui** |
-| 7 | Publication de la dérive vers l'API | toujours | oui |
+### 1. Pipeline de préparation des données (`build_dataset.py`)
+
+Transforme les 9 fichiers relationnels Olist en un jeu tabulaire propre (une ligne = une commande) :
+
+1. **Filtrage** : conservation uniquement des commandes au statut `delivered` disposant des dates de
+   livraison réelle et promise.
+2. **Calcul de la cible** : `retard = 1` si `order_delivered_customer_date > order_estimated_delivery_date`,
+   sinon `0`.
+3. **Agrégation par commande** : regroupement des articles (`n_items`, `n_sellers`, `price_sum`,
+   `freight_sum`, `weight_g`) pour éviter les doublons après jointure.
+4. **Feature engineering sans fuite** : calcul des variables connues à l'instant t₀ de l'achat
+   (délai promis `promised_days`, marge vendeur `seller_margin_days`, distance Haversine `distance_km`,
+   `same_state`, composantes temporelles).
+5. **Sortie** : écriture de `data/processed/olist_delay.csv`, puis versionnement via DVC.
+
+### 2. Pipeline d'entraînement et de sélection (Notebooks `01`–`04` & `train_model.py`)
+
+1. **Découpage temporel strict** : séparation chronologique en `train`, `validation` et `test` pour
+   reproduire les conditions réelles de mise en production.
+2. **Prétraitement reproductible** : encodage et mise à l'échelle via `backend/src/preprocessing.py`
+   (ajusté uniquement sur le `train`).
+3. **Compétition multi-modèles** : entraînement d'une baseline puis de modèles de gradient boosting
+   (`LightGBM`, `XGBoost`, et `RandomForest` dans le pipeline automatisé), tous tracés dans MLflow.
+4. **Sélection par PR-AUC** : classement des modèles sur le jeu de validation selon la courbe
+   Précision-Rappel (adaptée aux classes déséquilibrées).
+5. **Optimisation du seuil & enregistrement** : choix du seuil minimisant le coût métier sur la
+   validation, puis promotion dans le registre MLflow sous l'alias `champion` et export dans
+   `artifacts/model/` (`model.pkl` + `metadata.json`).
+
+### 3. Pipeline automatisé CI / CT (GitHub Actions)
+
+* **Volet CI (à chaque commit / pull request)** : exécution des tests unitaires et de contrat
+  (`pytest test/`) ainsi que construction de l'image Docker.
+* **Volet CT — Ré-entraînement continu (sur arrivée de nouvelles données / planification)** :
+
+| # | Étape | Script / Commande | Condition | Bloquante | Rôle dans la démarche |
+|---|---|---|---|---|---|
+| 1 | Récupération du code et des données | `dvc pull` | toujours | oui | Synchronise la dernière version de référence (`olist_delay.csv`) et le lot récent (`new_data.csv`) |
+| 2 | **Validation des données** | `pipeline/validate_data.py` | toujours | **oui** | Contrôle le schéma, les types, l'absence de nulls critiques, les bornes, la taille minimale (`MIN_NEW_ROWS`) et les États connus |
+| 3 | **Détection de dérive** | `pipeline/drift_detection.py` | toujours | — | Analyse Evidently sur `distance_km`, `promised_days`, `freight_sum`, `weight_g`, `customer_state`, `month` |
+| 4 | **Entraînement conditionnel** | `pipeline/train_model.py` | dérive > `DRIFT_THRESHOLD` | oui | Ré-entraîne LightGBM, XGBoost et RandomForest sur les données à jour et recalcule le seuil optimal |
+| 5 | **Arbitrage Champion / Challenger** | `pipeline/register_best_model.py` | dérive | oui | Compare le meilleur nouveau run (`val_pr_auc`) au champion actuel et écrit `artifacts/promotion.json` |
+| 6 | **Quality Gate métier** | `test/test_delay_scenario.py` | dérive | **oui** | Vérifie que le challenger détecte au moins `MIN_DETECTED` retards sur un jeu fixe critique avant promotion |
+| 7 | **Publication de la dérive** | `pipeline/publish_drift.py` | toujours | oui | Envoie le score et l'état de dérive à l'API via `POST /update-drift-metrics` |
+
+### 4. Pipeline d'inférence en production (FastAPI)
+
+Lorsqu'une requête arrive sur `POST /predict` :
+
+1. Validation automatique des champs d'entrée par **Pydantic**.
+2. Transformation des variables brutes via `backend/src/preprocessing.py` (garantit l'absence de
+   *training-serving skew*).
+3. Calcul de la probabilité de retard `p` (entre 0 et 1) par le modèle `champion` chargé au démarrage.
+4. Décision binaire (`1` = retard, `0` = à l'heure) selon le seuil résolu (`DECISION_THRESHOLD` > `metadata.json` > `0.5`).
+5. Mise à jour des compteurs et histogrammes Prometheus (`/metrics`).
 
 ### Champion / challenger
 
